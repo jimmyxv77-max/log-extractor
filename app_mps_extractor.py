@@ -8,7 +8,7 @@ import io
 import json
 import os
 import re
-from datetime import datetime
+from datetime import date, datetime
 
 import openpyxl
 import pandas as pd
@@ -35,6 +35,16 @@ LANG = {
         "local_found": "已检测到本地文件：",
         "local_missing": "当前目录未找到 Passdown 2027.xlsx，请切换为上传模式。",
         "fallback_sku": "机台未精确命中时允许按 SKU 兜底查找配方",
+        "ref_date_label": "排产基准日期（默认今天，用于判断临近/超期）",
+        "urgent_days_label": "临近预警提前天数",
+        "prio_filter": "生产优先级筛选",
+        "prio_all": "全部优先级",
+        "prio_urgent_only": "🔥 仅看紧急（已超期 + 今日到期 + 临近）",
+        "prio_overdue": "🔴 已超期 (Overdue)",
+        "prio_due": "🟠 今日到期 / 进行中",
+        "prio_soon": "🟡 临近计划预警",
+        "prio_normal": "🟢 正常排期",
+        "metric_urgent": "紧急优先(超期/临近)",
         "btn_run": "🚀 生成机台任务看板",
         "warn_no_file": "请先在左侧上传 Excel 文件，或确保本地存在 Passdown 2027.xlsx。",
         "err_missing_sheet": "缺少必要工作表：",
@@ -81,6 +91,16 @@ LANG = {
         "local_found": "Local file detected: ",
         "local_missing": "Passdown 2027.xlsx not found in current folder. Please upload a file.",
         "fallback_sku": "Fallback to SKU-only recipe lookup if M/C differs",
+        "ref_date_label": "Reference Date (Default Today for Urgency)",
+        "urgent_days_label": "Upcoming Alert Window (Days)",
+        "prio_filter": "Schedule Priority",
+        "prio_all": "All Priorities",
+        "prio_urgent_only": "🔥 Urgent Only (Overdue + Due + Upcoming)",
+        "prio_overdue": "🔴 Overdue",
+        "prio_due": "🟠 Due Today / Active",
+        "prio_soon": "🟡 Upcoming Alert",
+        "prio_normal": "🟢 Scheduled",
+        "metric_urgent": "Urgent Tasks",
         "btn_run": "🚀 Generate Task Board",
         "warn_no_file": "Please upload an Excel file in the sidebar or place Passdown 2027.xlsx locally.",
         "err_missing_sheet": "Missing required worksheet: ",
@@ -197,12 +217,61 @@ def load_data_sheet(ws_data, start_row: int = 12) -> dict[tuple[str, str], list[
     return lookup
 
 
+def parse_plan_date(val) -> date | None:
+    if val is None:
+        return None
+    if isinstance(val, datetime):
+        return val.date()
+    if isinstance(val, date):
+        return val
+    s = str(val).strip()
+    if not s or s.lower() in ("nan", "none", "nat"):
+        return None
+    for fmt in ("%Y-%m-%d", "%Y/%m/%d", "%d/%m/%Y", "%m/%d/%Y", "%Y-%m-%d %H:%M:%S", "%d/%m/%Y %H:%M:%S"):
+        try:
+            return datetime.strptime(s, fmt).date()
+        except ValueError:
+            continue
+    return None
+
+
 def fmt_date(val) -> str:
+    d = parse_plan_date(val)
+    if d is not None:
+        return d.strftime("%Y-%m-%d")
     if val is None:
         return ""
-    if isinstance(val, datetime):
-        return val.strftime("%Y-%m-%d")
     return str(val).strip()
+
+
+def calc_schedule_priority(plan_start_val, plan_end_val, ref_day: date, warn_days: int = 2) -> tuple[int, str, str, str]:
+    """
+    返回 (排序权重 rank, 简短标签 short_label, 优先级标签 label, 交期倒计时说明 delta_text)
+    rank: 1=已超期, 2=今日到期/进行中, 3=临近计划(<=warn_days天), 4=正常排期, 5=无计划日期
+    """
+    d_start = parse_plan_date(plan_start_val)
+    d_end = parse_plan_date(plan_end_val)
+    if d_start is None and d_end is None:
+        return 5, "⚪ 无日期", "⚪ P5-无日期", "-"
+
+    target_end = d_end if d_end is not None else d_start
+    target_start = d_start if d_start is not None else d_end
+
+    if ref_day > target_end:
+        overdue_d = (ref_day - target_end).days
+        return 1, "🔴 P1", "🔴 P1-超期", f"超期 {overdue_d} 天"
+
+    if target_start <= ref_day <= target_end:
+        rem_d = (target_end - ref_day).days
+        if rem_d == 0:
+            return 2, "🟠 P2", "🟠 P2-今日/进行", "今日截止"
+        return 2, "🟠 P2", "🟠 P2-今日/进行", f"剩 {rem_d} 天截止"
+
+    days_to_start = (target_start - ref_day).days
+    if days_to_start <= warn_days:
+        return 3, "🟡 P3", "🟡 P3-临近", f"{days_to_start} 天后开始"
+
+    return 4, "🟢 P4", "🟢 P4-正常", f"{days_to_start} 天后开始"
 
 
 def clean_step_name(val, step_no: int) -> str:
@@ -264,6 +333,10 @@ def calc_duration_minutes(start_str: str, end_str: str) -> str:
 
 TASK_COLS = [
     "Task_UID",
+    "Priority Rank",
+    "Priority Short",
+    "Priority",
+    "Schedule Delta",
     "Machine",
     "Work Center",
     "Order",
@@ -283,10 +356,12 @@ TASK_COLS = [
 ]
 
 TRACE_FORM_COLS = [
+    "Priority",
     "Machine",
     "Work Center",
     "Order",
     "SKU",
+    "Qty",
     "Op",
     "Task Type",
     "Plan Start",
@@ -303,7 +378,7 @@ TRACE_FORM_COLS = [
 ]
 
 
-def process_tasks(file_bytes: bytes, allow_sku_fallback: bool = True):
+def process_tasks(file_bytes: bytes, allow_sku_fallback: bool = True, ref_day: date | None = None, warn_days: int = 2):
     wb = openpyxl.load_workbook(io.BytesIO(file_bytes), data_only=True)
     try:
         for req in ("MPS pulled data", "WC VS MC", "Data"):
@@ -314,6 +389,8 @@ def process_tasks(file_bytes: bytes, allow_sku_fallback: bool = True):
         data_lookup = load_data_sheet(wb["Data"], start_row=12)
         ws_mps = wb["MPS pulled data"]
 
+        if ref_day is None:
+            ref_day = datetime.now().date()
         all_tasks = []
         machine_tasks: dict[str, list[dict]] = {}
         seq_counter = 0
@@ -370,9 +447,16 @@ def process_tasks(file_bytes: bytes, allow_sku_fallback: bool = True):
                     else:
                         r1, r2, r3, r4 = d_entry.get("V"), d_entry.get("Y"), None, None
 
+                    prio_rank, prio_short, prio_label, sched_delta = calc_schedule_priority(
+                        plan_start, plan_end, ref_day=ref_day, warn_days=warn_days
+                    )
                     uid = make_task_uid(mc_norm, order_val, sku_val, op_val, d_entry.get("data_row"), seq_counter)
                     rec = {
                         "Task_UID": uid,
+                        "Priority Rank": prio_rank,
+                        "Priority Short": prio_short,
+                        "Priority": prio_label,
+                        "Schedule Delta": sched_delta,
                         "Machine": mc_norm,
                         "Work Center": wc_val,
                         "Order": order_val,
@@ -392,6 +476,18 @@ def process_tasks(file_bytes: bytes, allow_sku_fallback: bool = True):
                     }
                     all_tasks.append(rec)
                     machine_tasks.setdefault(mc_norm, []).append(rec)
+
+        def _sort_key(item: dict):
+            return (
+                item.get("Priority Rank", 9),
+                item.get("Plan Start") or "9999-12-31",
+                item.get("Plan End") or "9999-12-31",
+                str(item.get("Order") or ""),
+            )
+
+        all_tasks.sort(key=_sort_key)
+        for mc_k in machine_tasks:
+            machine_tasks[mc_k].sort(key=_sort_key)
 
         return pd.DataFrame(all_tasks, columns=TASK_COLS), machine_tasks
     finally:
@@ -421,10 +517,12 @@ def build_trace_form_df(df_tasks: pd.DataFrame, traces: dict) -> pd.DataFrame:
             else:
                 st_status = "Pending"
             rows.append({
+                "Priority": t_info.get("Priority"),
                 "Machine": t_info.get("Machine"),
                 "Work Center": t_info.get("Work Center"),
                 "Order": t_info.get("Order"),
                 "SKU": t_info.get("SKU"),
+                "Qty": t_info.get("Qty"),
                 "Op": t_info.get("Op"),
                 "Task Type": t_info.get("Task Type"),
                 "Plan Start": t_info.get("Plan Start"),
@@ -446,7 +544,7 @@ def build_excel_bytes(df_all: pd.DataFrame, machine_tasks: dict[str, list[dict]]
     out_wb = openpyxl.Workbook()
     ws_all = out_wb.active
     ws_all.title = "All_Machines"
-    export_task_cols = [c for c in TASK_COLS if c != "Task_UID"]
+    export_task_cols = [c for c in TASK_COLS if c not in ("Task_UID", "Priority Rank", "Priority Short")]
     ws_all.append(export_task_cols)
     for row in df_all[export_task_cols].itertuples(index=False, name=None):
         ws_all.append(list(row))
@@ -498,21 +596,36 @@ with st.sidebar:
             st.warning(T["local_missing"])
 
     allow_fallback = st.checkbox(T["fallback_sku"], value=True)
+    ref_date_input = st.date_input(T["ref_date_label"], value=datetime.now().date())
+    warn_days_input = st.number_input(T["urgent_days_label"], min_value=0, max_value=14, value=2, step=1)
     run_btn = st.button(T["btn_run"], type="primary", use_container_width=True)
 
 st.title(T["title"])
 st.caption(T["subtitle"])
 
-if run_btn or ("board_data" not in st.session_state and file_bytes is not None):
+cur_param_sig = (ref_date_input.isoformat(), int(warn_days_input), bool(allow_fallback))
+need_refresh = (
+    run_btn
+    or ("board_data" not in st.session_state and file_bytes is not None)
+    or ("board_data" in st.session_state and file_bytes is not None and st.session_state["board_data"].get("param_sig") != cur_param_sig)
+)
+
+if need_refresh:
     if file_bytes is None:
         st.warning(T["warn_no_file"])
     else:
         try:
-            df_all, machine_tasks = process_tasks(file_bytes, allow_sku_fallback=allow_fallback)
+            df_all, machine_tasks = process_tasks(
+                file_bytes,
+                allow_sku_fallback=allow_fallback,
+                ref_day=ref_date_input,
+                warn_days=int(warn_days_input),
+            )
             st.session_state["board_data"] = {
                 "df_all": df_all,
                 "machine_tasks": machine_tasks,
                 "ts": datetime.now().strftime("%Y%m%d_%H%M%S"),
+                "param_sig": cur_param_sig,
             }
         except ValueError as ve:
             st.error(f"{T['err_missing_sheet']} {ve}")
@@ -528,7 +641,7 @@ else:
 
     with st.container(border=True):
         st.subheader(T["filter_header"])
-        fc1, fc2, fc3, fc4 = st.columns([3, 2.5, 2, 2.5])
+        fc1, fc2, fc3, fc4, fc5 = st.columns([2.4, 2.2, 2.0, 1.8, 2.0])
         with fc1:
             selected_mcs = st.multiselect(
                 T["mc_multiselect"],
@@ -537,16 +650,39 @@ else:
                 placeholder="All Machines (显示全部机台)",
             )
         with fc2:
-            op_opt = st.selectbox(T["op_filter"], [T["op_all"], T["op_normal"], T["op_reclean"]])
+            prio_opt = st.selectbox(
+                T["prio_filter"],
+                [T["prio_all"], T["prio_urgent_only"], T["prio_overdue"], T["prio_due"], T["prio_soon"], T["prio_normal"]],
+            )
         with fc3:
-            st_opt = st.selectbox(T["status_filter"], [T["status_all"], T["status_matched"], T["status_nomatch"]])
+            op_opt = st.selectbox(T["op_filter"], [T["op_all"], T["op_normal"], T["op_reclean"]])
         with fc4:
+            st_opt = st.selectbox(T["status_filter"], [T["status_all"], T["status_matched"], T["status_nomatch"]])
+        with fc5:
             kw = st.text_input(T["search_kw"], "").strip().upper()
+        st.caption(
+            f"📌 **优先级说明（已按优先级自动置顶排序）**："
+            f"`🔴 P1-超期`（已过 Plan End） ｜ "
+            f"`🟠 P2-今日/进行`（当前处于计划起止窗口内） ｜ "
+            f"`🟡 P3-临近`（距 Plan Start ≤ {int(warn_days_input)} 天） ｜ "
+            f"`🟢 P4-正常`（距 Plan Start > {int(warn_days_input)} 天）"
+        )
 
     filtered_df = df_all.copy()
     target_show_mcs = selected_mcs if selected_mcs else all_mc_names
     if not filtered_df.empty:
         filtered_df = filtered_df[filtered_df["Machine"].isin(target_show_mcs)]
+        if prio_opt == T["prio_urgent_only"]:
+            filtered_df = filtered_df[filtered_df["Priority Rank"].isin([1, 2, 3])]
+        elif prio_opt == T["prio_overdue"]:
+            filtered_df = filtered_df[filtered_df["Priority Rank"] == 1]
+        elif prio_opt == T["prio_due"]:
+            filtered_df = filtered_df[filtered_df["Priority Rank"] == 2]
+        elif prio_opt == T["prio_soon"]:
+            filtered_df = filtered_df[filtered_df["Priority Rank"] == 3]
+        elif prio_opt == T["prio_normal"]:
+            filtered_df = filtered_df[filtered_df["Priority Rank"] == 4]
+
         if op_opt == T["op_normal"]:
             filtered_df = filtered_df[filtered_df["Step Count"] == 4]
         elif op_opt == T["op_reclean"]:
@@ -568,13 +704,15 @@ else:
     df_trace_form = build_trace_form_df(df_all, st.session_state["traces"])
     excel_bytes = build_excel_bytes(df_all, data["machine_tasks"], df_trace_form)
 
-    m1, m2, m3, m4, m5, m6 = st.columns([1.1, 1.1, 1.2, 1.2, 1.2, 2.4])
+    m1, m2, m3, m4, m5, m6, m7 = st.columns([1.0, 1.0, 1.3, 1.1, 1.1, 1.0, 2.3])
     m1.metric(T["metric_machines"], len(target_show_mcs))
     m2.metric(T["metric_tasks"], len(filtered_df))
-    m3.metric(T["metric_normal"], int((filtered_df["Step Count"] == 4).sum()) if not filtered_df.empty else 0)
-    m4.metric(T["metric_reclean"], int((filtered_df["Step Count"] == 2).sum()) if not filtered_df.empty else 0)
-    m5.metric(T["metric_norecipe"], int((filtered_df["Recipe Status"] == "No recipe").sum()) if not filtered_df.empty else 0)
-    with m6:
+    urgent_cnt = int(filtered_df["Priority Rank"].isin([1, 2, 3]).sum()) if not filtered_df.empty else 0
+    m3.metric(T["metric_urgent"], urgent_cnt)
+    m4.metric(T["metric_normal"], int((filtered_df["Step Count"] == 4).sum()) if not filtered_df.empty else 0)
+    m5.metric(T["metric_reclean"], int((filtered_df["Step Count"] == 2).sum()) if not filtered_df.empty else 0)
+    m6.metric(T["metric_norecipe"], int((filtered_df["Recipe Status"] == "No recipe").sum()) if not filtered_df.empty else 0)
+    with m7:
         st.write("")
         st.download_button(
             label=T["btn_download_xlsx"],
@@ -634,10 +772,11 @@ else:
             def format_mc_task_label(u: str) -> str:
                 r = uid_to_rec[u]
                 tr_badge = "✅已填" if u in st.session_state["traces"] else "⏳未填"
+                qty_disp = r['Qty'] if pd.notna(r['Qty']) else '-'
+                step_tag = f"{r['Step Count']}步"
                 return (
-                    f"[{tr_badge}] Order:{r['Order']} | SKU:{r['SKU']} | "
-                    f"Op:{r['Op']} ({r['Task Count'] if 'Task Count' in r else r['Task Type']}) | "
-                    f"Plan:{r['Plan Start']}~{r['Plan End']}"
+                    f"[{tr_badge}] {r['Priority Short']} | Order:{r['Order']} | SKU:{r['SKU']} | "
+                    f"Qty:{qty_disp} | Op:{r['Op']}({step_tag}) | {r['Plan Start']}~{r['Plan End']}"
                 )
 
             with sel_task_col:
@@ -651,23 +790,55 @@ else:
             saved_payload = st.session_state["traces"].get(sel_uid, {})
             saved_steps_map = {item.get("step_no"): item for item in saved_payload.get("steps", [])}
 
+            qty_cur_disp = cur_task['Qty'] if pd.notna(cur_task['Qty']) else '-'
             st.info(
-                f"机台：**{cur_task['Machine']}** ｜ 订单：**{cur_task['Order']}** ｜ SKU：**{cur_task['SKU']}** ｜ "
-                f"Op：**{cur_task['Op']}**（{cur_task['Task Type']}）｜ "
+                f"优先级：**{cur_task['Priority']}** ｜ 机台：**{cur_task['Machine']}** ｜ 订单：**{cur_task['Order']}** ｜ "
+                f"SKU：**{cur_task['SKU']}** ｜ Qty：**{qty_cur_disp}** ｜ Op：**{cur_task['Op']}**（{cur_task['Task Type']}）｜ "
                 f"计划时间：**{cur_task['Plan Start'] or '-'} ~ {cur_task['Plan End'] or '-'}**"
             )
+
+            step_count = int(cur_task["Step Count"])
+            step_names = [clean_step_name(cur_task.get(f"Run {i}"), i) for i in range(1, step_count + 1)]
+
+            def _persist_current_task_trace(uid_target=sel_uid, op_k=f"op_input_{sel_uid}", n_steps=step_count, s_names=step_names):
+                op_txt = st.session_state.get(op_k, "")
+                steps_out = []
+                any_filled = bool((op_txt or "").strip())
+                for idx_s in range(1, n_steps + 1):
+                    st_k = f"s_start_{uid_target}_step{idx_s}"
+                    en_k = f"s_end_{uid_target}_step{idx_s}"
+                    rm_k = f"rem_{uid_target}_step{idx_s}"
+                    a_s = st.session_state.get(st_k, "")
+                    a_e = st.session_state.get(en_k, "")
+                    r_m = st.session_state.get(rm_k, "")
+                    if (a_s or "").strip() or (a_e or "").strip() or (r_m or "").strip():
+                        any_filled = True
+                    steps_out.append({
+                        "step_no": idx_s,
+                        "step_name": s_names[idx_s - 1],
+                        "actual_start": a_s,
+                        "actual_end": a_e,
+                        "remark": r_m,
+                    })
+                if any_filled or uid_target in st.session_state["traces"]:
+                    st.session_state["traces"][uid_target] = {
+                        "operator": op_txt,
+                        "steps": steps_out,
+                        "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    }
+                    save_traces_to_disk(st.session_state["traces"])
+
+            op_state_key = f"op_input_{sel_uid}"
+            if op_state_key not in st.session_state:
+                st.session_state[op_state_key] = saved_payload.get("operator", "")
 
             op_col, _ = st.columns([2, 4])
             with op_col:
                 operator_val = st.text_input(
                     T["operator_label"],
-                    value=saved_payload.get("operator", ""),
-                    key=f"op_input_{sel_uid}",
+                    key=op_state_key,
+                    on_change=_persist_current_task_trace,
                 )
-
-            step_count = int(cur_task["Step Count"])
-            step_names = [clean_step_name(cur_task.get(f"Run {i}"), i) for i in range(1, step_count + 1)]
-            now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
             collected_steps = []
             for s_idx in range(1, step_count + 1):
@@ -676,31 +847,62 @@ else:
                 s_key_prefix = f"{sel_uid}_step{s_idx}"
                 start_state_key = f"s_start_{s_key_prefix}"
                 end_state_key = f"s_end_{s_key_prefix}"
+                rem_state_key = f"rem_{s_key_prefix}"
 
                 if start_state_key not in st.session_state:
                     st.session_state[start_state_key] = prev_st.get("actual_start", "")
                 if end_state_key not in st.session_state:
                     st.session_state[end_state_key] = prev_st.get("actual_end", "")
+                if rem_state_key not in st.session_state:
+                    st.session_state[rem_state_key] = prev_st.get("remark", "")
+
+                def _set_now_start(k=start_state_key):
+                    st.session_state[k] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                    _persist_current_task_trace()
+
+                def _set_now_end(k=end_state_key):
+                    st.session_state[k] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                    _persist_current_task_trace()
 
                 sc1, sc2, sc3, sc4, sc5, sc6 = st.columns([1.8, 2.1, 1.1, 2.1, 1.1, 1.8])
                 with sc1:
                     st.markdown(f"**Step {s_idx}**\n`{st_name}`")
                 with sc2:
-                    st.text_input("真实开始", key=start_state_key, placeholder="YYYY-MM-DD HH:MM:SS")
+                    st.text_input(
+                        "真实开始",
+                        key=start_state_key,
+                        placeholder="YYYY-MM-DD HH:MM:SS",
+                        on_change=_persist_current_task_trace,
+                    )
                 with sc3:
                     st.write("")
-                    if st.button(T["btn_now_start"], key=f"btn_s_{s_key_prefix}", use_container_width=True):
-                        st.session_state[start_state_key] = now_str
-                        st.rerun()
+                    st.button(
+                        T["btn_now_start"],
+                        key=f"btn_s_{s_key_prefix}",
+                        use_container_width=True,
+                        on_click=_set_now_start,
+                    )
                 with sc4:
-                    st.text_input("真实结束", key=end_state_key, placeholder="YYYY-MM-DD HH:MM:SS")
+                    st.text_input(
+                        "真实结束",
+                        key=end_state_key,
+                        placeholder="YYYY-MM-DD HH:MM:SS",
+                        on_change=_persist_current_task_trace,
+                    )
                 with sc5:
                     st.write("")
-                    if st.button(T["btn_now_end"], key=f"btn_e_{s_key_prefix}", use_container_width=True):
-                        st.session_state[end_state_key] = now_str
-                        st.rerun()
+                    st.button(
+                        T["btn_now_end"],
+                        key=f"btn_e_{s_key_prefix}",
+                        use_container_width=True,
+                        on_click=_set_now_end,
+                    )
                 with sc6:
-                    rem_val = st.text_input(T["note_label"], value=prev_st.get("remark", ""), key=f"rem_{s_key_prefix}")
+                    rem_val = st.text_input(
+                        T["note_label"],
+                        key=rem_state_key,
+                        on_change=_persist_current_task_trace,
+                    )
 
                 dur_min = calc_duration_minutes(st.session_state[start_state_key], st.session_state[end_state_key])
                 if dur_min:
@@ -717,12 +919,7 @@ else:
             b1, b2, _ = st.columns([2, 1.5, 4])
             with b1:
                 if st.button(T["btn_save_trace"], type="primary", use_container_width=True):
-                    st.session_state["traces"][sel_uid] = {
-                        "operator": operator_val,
-                        "steps": collected_steps,
-                        "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                    }
-                    save_traces_to_disk(st.session_state["traces"])
+                    _persist_current_task_trace()
                     st.success(T["saved_msg"])
                     st.rerun()
             with b2:
@@ -730,9 +927,11 @@ else:
                     if sel_uid in st.session_state["traces"]:
                         del st.session_state["traces"][sel_uid]
                         save_traces_to_disk(st.session_state["traces"])
+                    st.session_state.pop(f"op_input_{sel_uid}", None)
                     for s_idx in range(1, 5):
                         st.session_state.pop(f"s_start_{sel_uid}_step{s_idx}", None)
                         st.session_state.pop(f"s_end_{sel_uid}_step{s_idx}", None)
+                        st.session_state.pop(f"rem_{sel_uid}_step{s_idx}", None)
                     st.info(T["cleared_msg"])
                     st.rerun()
 
@@ -751,33 +950,53 @@ else:
             )
 
     st.divider()
-    st.subheader(T["section_board"])
+    b_head_l, b_head_r = st.columns([2.2, 2.8])
+    with b_head_l:
+        st.subheader(T["section_board"])
+    with b_head_r:
+        board_mc_filter = st.multiselect(
+            "清单区机台筛选（默认全部机台平铺）",
+            options=target_show_mcs,
+            default=[],
+            key="board_section_mc_filter",
+            placeholder="全部机台 (All)",
+        )
 
+    board_mcs = board_mc_filter if board_mc_filter else target_show_mcs
+
+    # 参照机台页页眉列序：Work Center, Order, SKU, Qty, Op, Plan Start, Plan End, Run 1~4 + 状态/来源机台
     display_cols = [
-        "Work Center", "Order", "SKU", "Qty", "Op", "Task Type",
-        "Plan Start", "Plan End", "Run 1", "Run 2", "Run 3", "Run 4",
+        "Priority", "Work Center", "Order", "SKU", "Qty", "Op",
+        "Plan Start", "Plan End", "Schedule Delta",
+        "Run 1", "Run 2", "Run 3", "Run 4",
         "Recipe Status", "Source M/C",
     ]
 
-    for mc in target_show_mcs:
+    for mc in board_mcs:
         mc_df = filtered_df[filtered_df["Machine"] == mc]
-        if mc_df.empty and (op_opt != T["op_all"] or st_opt != T["status_all"] or kw):
+        if mc_df.empty and (op_opt != T["op_all"] or st_opt != T["status_all"] or prio_opt != T["prio_all"] or kw):
             continue
 
         total_cnt = len(mc_df)
+        urgent_mc_cnt = int(mc_df["Priority Rank"].isin([1, 2, 3]).sum()) if total_cnt else 0
+        qty_series = pd.to_numeric(mc_df["Qty"], errors="coerce") if total_cnt else pd.Series(dtype=float)
+        total_qty = qty_series.sum() if total_cnt else 0
+        total_qty_str = f"{int(total_qty)}" if float(total_qty).is_integer() else f"{total_qty:.1f}"
         clean_cnt = int((mc_df["Step Count"] == 4).sum()) if total_cnt else 0
         reclean_cnt = int((mc_df["Step Count"] == 2).sum()) if total_cnt else 0
         norecipe_cnt = int((mc_df["Recipe Status"] == "No recipe").sum()) if total_cnt else 0
 
         with st.container(border=True):
-            h_left, h_right = st.columns([3, 4])
+            h_left, h_right = st.columns([2.0, 5.2])
             with h_left:
                 st.markdown(f"### 🖥️ `{mc}`")
             with h_right:
                 st.markdown(
                     f"**共 {total_cnt} 单** ｜ "
-                    f"常规清洗(4步): `{clean_cnt}` ｜ "
-                    f"返工清洗(2步): `{reclean_cnt}` ｜ "
+                    f"🔥 紧急/临近: **`{urgent_mc_cnt}`** ｜ "
+                    f"**总 Qty: `{total_qty_str}`** ｜ "
+                    f"常规(4步): `{clean_cnt}` ｜ "
+                    f"返工(2步): `{reclean_cnt}` ｜ "
                     f"缺配方: `{norecipe_cnt}`"
                 )
 
